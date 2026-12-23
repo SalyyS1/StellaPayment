@@ -104,8 +104,14 @@ class FakeInteraction:
         self.guild = SimpleNamespace(id=FakeBot.guild_id)
         self.user = SimpleNamespace(id=1, roles=[SimpleNamespace(id=roles[0])])
         self.channel = channel
-        self.response = AsyncMock()
+        # Discord accepts one first response to a command; everything after it has to be a followup.
+        self.responded = False
+        self.response = Mock(is_done=lambda: self.responded, defer=AsyncMock(side_effect=self._respond), send_message=AsyncMock(side_effect=self._respond))
         self.followup = AsyncMock()
+
+    async def _respond(self, *args, **kwargs):
+        if self.responded: raise discord.InteractionResponded(SimpleNamespace())
+        self.responded = True
 
     @property
     def reply(self):

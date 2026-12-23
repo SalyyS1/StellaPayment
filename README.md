@@ -55,7 +55,7 @@ Bot sẽ chạy cùng FastAPI trên `0.0.0.0:19131`.
 - Hóa đơn đã huỷ hoặc hết hạn mà vẫn được thanh toán thì giao dịch vẫn được ghi nhận, kèm cảnh báo trong kênh log.
 
 ### Sử dụng lệnh
-- `/payment user amount`: tạo QR cho người dùng chỉ định, gửi embed vào kênh hiện tại.
+- `/payment user amount`: tạo QR cho người dùng chỉ định, gửi embed vào kênh hiện tại. Nếu PayOS không trả lời trong 30 giây hoặc không gửi được QR vào kênh, bot báo lỗi; hóa đơn không gửi được QR sẽ được huỷ trên PayOS.
 - `/cancelpayment order_code`: huỷ hóa đơn đang chờ theo mã đơn, trên cả PayOS để QR đã lưu không còn thanh toán được. Nếu PayOS không xác nhận việc huỷ, hóa đơn được giữ nguyên và bot báo lỗi.
 - `/status`: xem ping, RAM, uptime.
 - `/list`: liệt kê top khách hàng theo tổng chi tiêu.

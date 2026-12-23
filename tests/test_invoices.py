@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +9,7 @@ from pymongo.errors import AutoReconnect
 from cogs import commands as cog_module
 from cogs.commands import BotCommands
 from fakes import FakeBot, FakeInteraction, make_database
+from utils import utils
 
 ORDER = 123456789
 
@@ -132,3 +134,34 @@ def test_payment_command_answers_when_payos_refuses_the_order(bot, monkeypatch):
 
     assert "Không tạo được" in request_payment(bot, monkeypatch, build_payment)
     bot.channel.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("payos_error, state", [(None, "cancelled"), (RuntimeError("PayOS is down"), "pending")])
+def test_order_is_cancelled_when_its_qr_cannot_be_posted(bot, monkeypatch, payos_error, state):
+    async def build_payment(**kwargs):
+        await bot.db.add_invoice(ORDER, 1, 2, 3, 2000)
+        return SimpleNamespace(ordercode=ORDER, embed=SimpleNamespace(title="QR"), view=None)
+
+    bot.channel.send.side_effect = RuntimeError("missing access")
+    bot.payos.cancelPaymentLink.side_effect = payos_error
+    assert "Không tạo được" in request_payment(bot, monkeypatch, build_payment)
+    bot.payos.cancelPaymentLink.assert_called_once_with(ORDER)
+    # An order that may still be payable stays pending until it expires.
+    assert status(bot) == state
+
+
+def test_cancelling_ends_when_payos_does_not_answer(bot, monkeypatch):
+    add_invoice(bot)
+    released = threading.Event()
+    monkeypatch.setattr(utils, "PAYOS_TIMEOUT", 0.05, raising=False)
+    bot.payos.cancelPaymentLink.side_effect = lambda order_code: released.wait(5)
+    interaction = FakeInteraction()
+
+    async def run():
+        # The thread is released at the end, otherwise it would keep the test process alive.
+        try: await asyncio.wait_for(BotCommands.cancelpayment.callback(BotCommands(bot), interaction, ORDER), 2)
+        finally: released.set()
+
+    asyncio.run(run())
+    assert "Chưa huỷ được" in interaction.reply
+    assert status(bot) == "pending"

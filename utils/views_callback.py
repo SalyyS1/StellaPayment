@@ -1,4 +1,3 @@
-import asyncio
 import pytz
 import random
 import discord
@@ -8,7 +7,7 @@ from discord.ext import commands
 from payos import PaymentData
 from pymongo.errors import DuplicateKeyError
 from utils.database import INVOICE_LIFETIME
-from utils.utils import vndformat, vnd2text
+from utils.utils import call_payos, vndformat, vnd2text
 from datetime import datetime, timedelta, timezone
 
 @dataclass
@@ -37,7 +36,7 @@ async def build_payment(inuser: int, payer: discord.User, amount: int, bot: comm
     # Stored before the customer can see the QR, so that no payment arrives for an unknown invoice.
     ordercode = await create_invoice(bot, inuser, payer.id, getattr(channel, "id", 0), amount, expiresat)
     description = str(ordercode)
-    pay = await asyncio.to_thread(bot.payos.createPaymentLink, paymentData=PaymentData(
+    pay = await call_payos(bot.payos.createPaymentLink, paymentData=PaymentData(
         orderCode=ordercode,
         amount=amount,
         expiredAt=expiresat,
@@ -51,7 +50,7 @@ async def build_payment(inuser: int, payer: discord.User, amount: int, bot: comm
         ":bank: **|** **Thông tin:**\n"
         f"> Người thanh toán: {payer.mention}\n"
         f"> Thành tiền: `{vndformat(amount)}`\n"
-        f"> Thành chữ: `{await vnd2text(amount)}`\n"
+        f"> Thành chữ: `{vnd2text(amount)}`\n"
         f"> Nội dung thanh toán: `{description}`\n"
         f"> Mã đơn: `{ordercode}`\n"
     )

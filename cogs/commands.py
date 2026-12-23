@@ -1,5 +1,4 @@
 from __future__ import annotations
-import asyncio
 import time
 import discord
 import psutil
@@ -9,7 +8,7 @@ from discord.ui import Button, View
 from discord import app_commands
 from discord.ext import commands, tasks
 from datetime import datetime
-from utils.utils import vndformat, EmbedX
+from utils.utils import call_payos, vndformat, EmbedX
 from utils.views import PaginatedView
 from utils.views_callback import build_payment
 
@@ -37,13 +36,22 @@ class BotCommands(commands.Cog):
         if not invoice["message_id"]: return channel, None
         return channel, await self.attempt(channel.fetch_message(invoice["message_id"]))
 
+    async def withdraw_invoice(self, order_code: int):
+        """Cancel an invoice that staff are told was not created. If PayOS does not confirm it, the invoice expires by itself."""
+        try:
+            await call_payos(self.bot.payos.cancelPaymentLink, order_code)
+            await self.bot.db.close_invoice(order_code, "cancelled")
+        except Exception as e: self.bot.logger.error(f"Could not cancel invoice {order_code}: {e}")
+
     async def hasperm(self, interaction: discord.Interaction) -> bool:
+        # Discord accepts only one first response, and a deferred command has already given it.
+        reply = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
         if not interaction.guild or interaction.guild.id != self.bot.guild_id:
             view = View().add_item(Button(label="Click to join Stella Studio", url="https://discord.gg/4EBvf37MkU", style=discord.ButtonStyle.link))
-            await interaction.response.send_message(embed=EmbedX("❌ Lệnh này chỉ có thể sử dụng trong server Stella Studio", color=discord.Color.red()), view=view, ephemeral=True)
+            await reply(embed=EmbedX("❌ Lệnh này chỉ có thể sử dụng trong server Stella Studio", color=discord.Color.red()), view=view, ephemeral=True)
             return False
         if not any(role.id in roles for role in interaction.user.roles):
-            await interaction.response.send_message(embed=EmbedX("❌ Bạn không có quyền sử dụng lệnh này!", color=discord.Color.red()), ephemeral=True)
+            await reply(embed=EmbedX("❌ Bạn không có quyền sử dụng lệnh này!", color=discord.Color.red()), ephemeral=True)
             return False
         return True
 
@@ -56,11 +64,13 @@ class BotCommands(commands.Cog):
             await interaction.followup.send(embed=EmbedX("❌ Số tiền tối thiểu là 2,000 VND", color=discord.Color.red()), ephemeral=True)
             return
 
+        pay = None
         try:
             pay = await build_payment(inuser=interaction.user.id, payer=user, amount=amount, bot=self.bot, channel=interaction.channel, note=note)
             sent: discord.Message = await interaction.channel.send(embed=pay.embed, view=pay.view)
         except Exception as e:
             self.bot.logger.error(f"Could not create an invoice: {e}")
+            if pay: await self.withdraw_invoice(pay.ordercode)
             await interaction.followup.send(embed=EmbedX("❌ Không tạo được hóa đơn", "Vui lòng thử lại sau.", discord.Color.red()), ephemeral=True)
             return
         # The QR is already usable: without its message id it only cannot be deleted later.
@@ -99,7 +109,7 @@ class BotCommands(commands.Cog):
             return
         try:
             # A saved QR stays payable until PayOS itself has cancelled the order.
-            await asyncio.to_thread(self.bot.payos.cancelPaymentLink, order_code)
+            await call_payos(self.bot.payos.cancelPaymentLink, order_code)
             closed = await self.bot.db.close_invoice(order_code, "cancelled")
         except Exception as e:
             self.bot.logger.error(f"Could not cancel invoice {order_code}: {e}")
