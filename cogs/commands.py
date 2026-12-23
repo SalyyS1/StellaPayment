@@ -138,7 +138,9 @@ class BotCommands(commands.Cog):
         for idx, c in enumerate(customers, start=1):
             uid, total = int(c["_id"]), c.get("total_amount", 0)
             member, cached = guilds.get_member(uid) if guilds else None, self.bot.get_user(uid)
-            lines.append(f"**#{idx}** {member.mention if member else f"<@{uid}>"}\n> :bust_in_silhouette: `{member.display_name if member else cached.name if cached else f"ID: {uid}"}` `<{uid}>`\n> :coin: `{vndformat(total)}`\n")
+            mention = member.mention if member else f"<@{uid}>"
+            name = member.display_name if member else cached.name if cached else f"ID: {uid}"
+            lines.append(f"**#{idx}** {mention}\n> :bust_in_silhouette: `{name}` `<{uid}>`\n> :coin: `{vndformat(total)}`\n")
 
         await PaginatedView(lines, 5, ":notepad_spiral: Danh sách khách hàng").send_message(interaction)
 
@@ -158,7 +160,8 @@ class BotCommands(commands.Cog):
             uid, total = int(d["_id"]), int(d.get("total_amount", 0))
             member, cached = guild.get_member(uid) if guild else None, self.bot.get_user(uid)
             prefix = medals.get(idx, f"#{idx}")
-            lines.append(f"{prefix} {member.mention if member else f"<@{uid}>"} — `{vndformat(total)}`")
+            mention = member.mention if member else f"<@{uid}>"
+            lines.append(f"{prefix} {mention} — `{vndformat(total)}`")
         await interaction.followup.send(embed=EmbedX(f"📊 Top {lim} — {period}", "\n".join(lines), discord.Color.blue()))
 
     @app_commands.command(name="history", description="Lịch sử giao dịch của bạn theo khoảng thời gian")

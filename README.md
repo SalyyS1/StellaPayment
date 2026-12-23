@@ -81,6 +81,13 @@ Bot sẽ chạy cùng FastAPI trên `0.0.0.0:19131`.
 - Hạn chế chia sẻ token. Nếu lộ, hãy regenerate trên Discord Developer Portal.
 - Dịch vụ `pastes.dev` hiện dùng để chứa `inuser_id payer_id channel_id`. Cân nhắc thay bằng DB nội bộ hoặc ký/ mã hoá nội dung mô tả.
 
+### Chạy kiểm thử
+bash
+pip install -r requirements-dev.txt
+python -m pytest
+
+Kiểm thử dùng dữ liệu giả, không kết nối Discord, MongoDB hay PayOS.
+
 ### Khắc phục sự cố
 - Kiểm tra biến môi trường: `echo $Env:DISCORD_TOKEN` (PowerShell)
 - Kiểm tra kết nối MongoDB và URI.
