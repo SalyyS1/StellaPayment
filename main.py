@@ -4,7 +4,8 @@ import discord
 import os
 from dotenv import load_dotenv
 from utils.bot import Bot
-from fastapi import FastAPI, Request
+from utils.payos_webhook import verify_webhook
+from fastapi import FastAPI, HTTPException, Request
 from contextlib import asynccontextmanager
 
 load_dotenv()
@@ -27,7 +28,11 @@ app.router.lifespan_context = lifespan
 
 @app.post("/api/payos")
 async def payos_callback(request: Request):
-    data = await request.json()
+    try:
+        data = verify_webhook(await request.body(), os.getenv("PAYOS_CHECKSUM_KEY"))
+    except ValueError as e:
+        bot.logger.warning(f"Rejected PayOS webhook: {e}")
+        raise HTTPException(status_code=400, detail="Invalid webhook")
     bot.dispatch("payos", data)
     return {"success": True}
 

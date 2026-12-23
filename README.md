@@ -48,7 +48,8 @@ Bot sẽ chạy cùng FastAPI trên `0.0.0.0:19131`.
 - URL: `http(s)://<domain_or_ip>:19131/api/payos`
 - Phương thức: POST
 - Đảm bảo cổng 19131 được mở ra internet hoặc dùng reverse proxy.
-- Nên cấu hình xác minh chữ ký (chưa bật trong code mẫu này).
+- Bot xác minh chữ ký của mọi webhook bằng `PAYOS_CHECKSUM_KEY`. Webhook sai chữ ký, hoặc khi biến này trống hay sai, sẽ bị từ chối (HTTP 400) và giao dịch không được ghi nhận. Lý do được ghi ở console.
+- Nếu số tiền nhận được khác với hóa đơn đang chờ, bot không ghi nhận giao dịch mà báo vào kênh log để staff kiểm tra.
 
 ### Sử dụng lệnh
 - `/payment user amount`: tạo QR cho người dùng chỉ định, gửi embed vào kênh hiện tại.

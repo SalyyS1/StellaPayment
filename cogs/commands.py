@@ -247,22 +247,35 @@ class BotCommands(commands.Cog):
     @commands.Cog.listener()
     async def on_payos(self, data: dict) -> None:
         try:
-            if not bool(data.get("success", False)) and str(data.get("desc", "")).lower() != "success": return await self.bot.log(title="❌ Webhook thất bại", message=f"Payload: `{data}`")
+            # PayOS signs only the inner data, so its result code must agree with the unsigned outer fields.
+            succeeded = bool(data.get("success", False)) or str(data.get("desc", "")).lower() == "success"
+            if not succeeded or data["data"].get("code", "00") != "00": return await self.bot.log(title="❌ Webhook thất bại", message=f"Payload: `{data}`")
 
             desc_key: str = str(data["data"]["description"]).split()[-1]
             amount: int = int(data["data"]["amount"])
             order_code: Optional[int] = data["data"].get("orderCode")
-            paste = requests.get(f"https://api.pastes.dev/{desc_key}", headers={"User-Agent": "Stella/1.0"}).text.split()
+            record: Optional[PaymentRecord] = next((r for r in self.bot.pending_payments.values() if r.order_code == order_code), None)
+            if record:
+                desc_key = record.description
+                if amount != record.amount:
+                    return await self.bot.log(
+                        title="⚠️ Số tiền không khớp hóa đơn",
+                        message=f"Đơn `{order_code}` của <@{record.payer_id}>: hóa đơn `{vndformat(record.amount)}`, đã nhận `{vndformat(amount)}`. Giao dịch chưa được ghi nhận, vui lòng kiểm tra trên PayOS."
+                    )
+                inuser_id, payer_id, channel_id = record.inuser_id, record.payer_id, record.channel_id
+            else:
+                # The invoice is no longer in memory (bot restarted, or invoice expired or cancelled).
+                paste = requests.get(f"https://api.pastes.dev/{desc_key}", headers={"User-Agent": "Stella/1.0"}).text.split()
+                inuser_id, payer_id, channel_id = int(paste[0]), int(paste[1]), int(paste[2])
 
-            inuser = await self.bot.fetch_user(int(paste[0]))
-            payer = await self.bot.fetch_user(int(paste[1]))
-            await self.bot.db.save(int(paste[1]), amount)
+            inuser = await self.bot.fetch_user(inuser_id)
+            payer = await self.bot.fetch_user(payer_id)
+            await self.bot.db.save(payer_id, amount)
 
             guild = self.bot.get_guild(self.bot.guild_id)
             member = guild.get_member(payer.id) if guild else None
             role = guild.get_role(894580615146508289) if guild else None
-            record: Optional[PaymentRecord] = self.bot.pending_payments.get(desc_key)
-            channel = self.bot.get_channel(int(paste[2]))
+            channel = self.bot.get_channel(channel_id)
             if record and record.expire_task and not record.expire_task.done():
                 record.expire_task.cancel()
 
