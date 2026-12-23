@@ -4,8 +4,10 @@ import hmac
 import json
 
 import pytest
+from pymongo.errors import AutoReconnect
 
 import main
+from fakes import make_database
 
 CHECKSUM_KEY = "test-checksum-key"  # same value as in conftest.py
 
@@ -26,10 +28,14 @@ def signed_body(key=CHECKSUM_KEY, **changes):
 
 
 @pytest.fixture
-def dispatched(monkeypatch):
-    events = []
-    monkeypatch.setattr(main.bot, "dispatch", lambda *args: events.append(args))
-    return events
+def received(monkeypatch):
+    bodies = []
+
+    async def receive_payment(bot, body):
+        bodies.append(body)
+
+    monkeypatch.setattr(main, "receive_payment", receive_payment)
+    return bodies
 
 
 def post(body):
@@ -51,16 +57,16 @@ def post(body):
     return next(message["status"] for message in sent if message["type"] == "http.response.start")
 
 
-def test_signed_webhook_is_accepted_and_dispatched_once(dispatched):
+def test_signed_webhook_is_accepted_and_received_once(received):
     body = signed_body()
     assert post(body) == 200
-    assert dispatched == [("payos", body)]
+    assert received == [body]
 
 
-def test_signed_webhook_is_accepted_when_payos_adds_a_field(dispatched):
+def test_signed_webhook_is_accepted_when_payos_adds_a_field(received):
     body = signed_body(newField="x")
     assert post(body) == 200
-    assert dispatched == [("payos", body)]
+    assert received == [body]
 
 
 @pytest.mark.parametrize("body", [
@@ -82,15 +88,33 @@ def test_signed_webhook_is_accepted_when_payos_adds_a_field(dispatched):
     pytest.param(b"\xff\xfe\xfd", id="not text"),
     pytest.param(b"[" * 100_000, id="deeply nested"),
 ])
-def test_unverified_webhook_is_rejected_without_dispatch(dispatched, body):
+def test_unverified_webhook_is_rejected_and_not_received(received, body):
     assert post(body) == 400
-    assert dispatched == []
+    assert received == []
 
 
 @pytest.mark.parametrize("key", ["", "  ", None])
-def test_webhook_is_rejected_when_no_checksum_key_is_configured(dispatched, monkeypatch, key):
+def test_webhook_is_rejected_when_no_checksum_key_is_configured(received, monkeypatch, key):
     # An empty key would otherwise let anyone compute a valid signature.
     if key is None: monkeypatch.delenv("PAYOS_CHECKSUM_KEY")
     else: monkeypatch.setenv("PAYOS_CHECKSUM_KEY", key)
     assert post(signed_body(key=key or "")) == 400
-    assert dispatched == []
+    assert received == []
+
+
+def test_payment_is_acknowledged_only_once_it_is_stored(monkeypatch):
+    db, events = make_database(monkeypatch), []
+    monkeypatch.setattr(main.bot, "db", db)
+    monkeypatch.setattr(main.bot, "dispatch", lambda *args: events.append(args))
+    asyncio.run(db.add_invoice(123, 1, 2, 3, 3000))
+
+    db.payments.failure = AutoReconnect("no database at db.example.com")
+    assert post(signed_body()) == 503
+    [(event, title, message)] = events
+    assert (event, title) == ("payment_problem", "❌ Chưa lưu được giao dịch")
+    assert "`123`" in message and "db.example.com" not in message
+
+    db.payments.failure = None
+    assert [post(signed_body()), post(signed_body())] == [200, 200]
+    assert [(row["user_id"], row["amount"]) for row in db.payments.rows.values()] == [(2, 3000)]
+    assert [event[0] for event in events[1:]] == ["payment_recorded"]

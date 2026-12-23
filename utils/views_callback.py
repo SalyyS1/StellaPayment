@@ -1,11 +1,13 @@
+import asyncio
 import pytz
 import random
 import discord
-import requests
 from dataclasses import dataclass
 from discord.ui import View
 from discord.ext import commands
 from payos import PaymentData
+from pymongo.errors import DuplicateKeyError
+from utils.database import INVOICE_LIFETIME
 from utils.utils import vndformat, vnd2text
 from datetime import datetime, timedelta, timezone
 
@@ -21,13 +23,24 @@ class EmptyView(View):
     def __init__(self):
         super().__init__(timeout=None)
 
+async def create_invoice(bot: commands.Bot, *details) -> int:
+    """Store an invoice under an unused order code and return that code."""
+    while True:
+        # Nine digits: above every code used before, and short enough for a PayOS description at any bank.
+        ordercode = random.randint(100_000_000, 999_999_999)
+        try: await bot.db.add_invoice(ordercode, *details)
+        except DuplicateKeyError: continue
+        return ordercode
+
 async def build_payment(inuser: int, payer: discord.User, amount: int, bot: commands.Bot, channel: discord.abc.Messageable, note: str | None = None) -> BuiltPayment:
-    description = requests.post("https://api.pastes.dev/post", data=f"{inuser} {payer.id} {getattr(channel, 'id', 0)}".encode("utf-8"), headers={"Content-Type": "text/plain"}).json().get("key")
-    ordercode = random.randint(1000, 999_999)
-    pay = bot.payos.createPaymentLink(paymentData=PaymentData(
+    expiresat = int((datetime.now(pytz.timezone('Asia/Ho_Chi_Minh')) + timedelta(seconds=INVOICE_LIFETIME)).astimezone(timezone.utc).timestamp())
+    # Stored before the customer can see the QR, so that no payment arrives for an unknown invoice.
+    ordercode = await create_invoice(bot, inuser, payer.id, getattr(channel, "id", 0), amount, expiresat)
+    description = str(ordercode)
+    pay = await asyncio.to_thread(bot.payos.createPaymentLink, paymentData=PaymentData(
         orderCode=ordercode,
         amount=amount,
-        expiredAt=int((datetime.now(pytz.timezone('Asia/Ho_Chi_Minh')) + timedelta(hours=3)).astimezone(timezone.utc).timestamp()),
+        expiredAt=expiresat,
         description=description,
         returnUrl="https://stellamc.net/",
         cancelUrl="https://stellamc.net/",

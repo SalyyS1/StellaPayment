@@ -3,12 +3,15 @@ import asyncio
 import os
 from datetime import datetime, timedelta
 from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo.errors import DuplicateKeyError
 from pymongo.server_api import ServerApi
 from dotenv import load_dotenv
 import io
 import csv
 
 load_dotenv()
+
+INVOICE_LIFETIME = 3 * 60 * 60  # seconds
 
 class DataBase:
     def __init__(self, bot):
@@ -17,6 +20,7 @@ class DataBase:
         self.client = AsyncIOMotorClient(mongo_uri, server_api=ServerApi("1"))
         self.db = self.client["stella"]
         self.payments = self.db["payments"]
+        self.invoices = self.db["invoices"]
         self.meta = self.db["meta"]
         self._cache = None
         self._cache_version = -1
@@ -35,8 +39,11 @@ class DataBase:
     async def _bump_version(self):
         await self.meta.update_one({"_id": "payments_cache"}, {"$inc": {"version": 1}, "$currentDate": {"updatedAt": True}}, upsert=True)
 
-    async def save(self, user_id: int, amount: int):
-        await self.payments.insert_one({"user_id": user_id, "amount": amount, "timestamp": datetime.now(),})
+    async def save(self, user_id: int, amount: int, order_code: int):
+        """Record the payment of an order. Recording the same order again changes nothing."""
+        # The order code as _id makes MongoDB refuse a second payment; older payments have generated ids.
+        try: await self.payments.insert_one({"_id": order_code, "user_id": user_id, "amount": amount, "timestamp": datetime.now(),})
+        except DuplicateKeyError: return await self._bump_version()
         await self._bump_version()
 
         if self._cache is not None:
@@ -45,6 +52,32 @@ class DataBase:
             else: self._cache.append({"_id": user_id, "total_amount": amount})
             self._cache.sort(key=lambda x: x["total_amount"], reverse=True)
             self._cache_ts = time.time()
+
+    # ==== Invoices: _id is the order code, status is pending, paid, cancelled or expired ====
+    async def add_invoice(self, order_code: int, inuser_id: int, payer_id: int, channel_id: int, amount: int, expires_at: int | None = None):
+        """Store a new pending invoice. Raises DuplicateKeyError if the order code is taken."""
+        await self.invoices.insert_one({
+            "_id": order_code, "inuser_id": inuser_id, "payer_id": payer_id, "channel_id": channel_id, "message_id": None,
+            "amount": amount, "expires_at": expires_at or int(time.time()) + INVOICE_LIFETIME, "status": "pending",
+        })
+
+    async def get_invoice(self, order_code: int) -> dict | None:
+        return await self.invoices.find_one({"_id": order_code})
+
+    async def set_invoice_message(self, order_code: int, message_id: int):
+        await self.invoices.update_one({"_id": order_code}, {"$set": {"message_id": message_id}})
+
+    async def due_invoices(self) -> list[dict]:
+        return [doc async for doc in self.invoices.find({"status": "pending", "expires_at": {"$lte": int(time.time())}})]
+
+    async def close_invoice(self, order_code: int, status: str) -> bool:
+        """Cancel or expire an invoice. False if it is no longer pending, for example because it was just paid."""
+        res = await self.invoices.update_one({"_id": order_code, "status": "pending"}, {"$set": {"status": status}})
+        return res.modified_count == 1
+
+    async def mark_paid(self, order_code: int, reference: str | None) -> dict | None:
+        """Mark an invoice paid and return it as it was before, or None if it was already paid."""
+        return await self.invoices.find_one_and_update({"_id": order_code, "status": {"$ne": "paid"}}, {"$set": {"status": "paid", "reference": reference}})
 
     async def list_customers(self, use_cache: bool = True):
         meta_ver = await self._meta_version()
