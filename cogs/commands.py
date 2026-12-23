@@ -1,47 +1,57 @@
 from __future__ import annotations
-import asyncio
 import time
 import discord
 import psutil
-import requests
 import io
-from dataclasses import dataclass
 from typing import Optional
 from discord.ui import Button, View
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from datetime import datetime
-from utils.utils import vndformat, EmbedX
+from utils.utils import call_payos, vndformat, EmbedX
 from utils.views import PaginatedView
 from utils.views_callback import build_payment
 
 roles = [1195351303182889031, 1204404049210769418, 1280481283713273969, 894579088843485244, 1275479502050426901]
 
-@dataclass
-class PaymentRecord:
-    description: str
-    order_code: int
-    amount: int
-    inuser_id: int
-    payer_id: int
-    channel_id: int
-    message_id: int
-    expires_at: int
-    paid: bool = False
-    cancelled: bool = False
-    expire_task: Optional[asyncio.Task] = None
-
 class BotCommands(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
+    async def cog_load(self):
+        self.expire_invoices.start()
+
+    async def cog_unload(self):
+        self.expire_invoices.cancel()
+
+    async def attempt(self, action):
+        """Await a Discord request whose failure must not stop the steps after it."""
+        try: return await action
+        except Exception as e: self.bot.logger.error(f"Discord request failed: {e}")
+
+    async def find_message(self, invoice: dict):
+        """Return the channel of an invoice and its QR message, None for what is not available."""
+        channel = self.bot.get_channel(invoice["channel_id"])
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)): return None, None
+        if not invoice["message_id"]: return channel, None
+        return channel, await self.attempt(channel.fetch_message(invoice["message_id"]))
+
+    async def withdraw_invoice(self, order_code: int):
+        """Cancel an invoice that staff are told was not created. If PayOS does not confirm it, the invoice expires by itself."""
+        try:
+            await call_payos(self.bot.payos.cancelPaymentLink, order_code)
+            await self.bot.db.close_invoice(order_code, "cancelled")
+        except Exception as e: self.bot.logger.error(f"Could not cancel invoice {order_code}: {e}")
+
     async def hasperm(self, interaction: discord.Interaction) -> bool:
+        # Discord accepts only one first response, and a deferred command has already given it.
+        reply = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
         if not interaction.guild or interaction.guild.id != self.bot.guild_id:
             view = View().add_item(Button(label="Click to join Stella Studio", url="https://discord.gg/4EBvf37MkU", style=discord.ButtonStyle.link))
-            await interaction.response.send_message(embed=EmbedX("❌ Lệnh này chỉ có thể sử dụng trong server Stella Studio", color=discord.Color.red()), view=view, ephemeral=True)
+            await reply(embed=EmbedX("❌ Lệnh này chỉ có thể sử dụng trong server Stella Studio", color=discord.Color.red()), view=view, ephemeral=True)
             return False
         if not any(role.id in roles for role in interaction.user.roles):
-            await interaction.response.send_message(embed=EmbedX("❌ Bạn không có quyền sử dụng lệnh này!", color=discord.Color.red()), ephemeral=True)
+            await reply(embed=EmbedX("❌ Bạn không có quyền sử dụng lệnh này!", color=discord.Color.red()), ephemeral=True)
             return False
         return True
 
@@ -54,66 +64,67 @@ class BotCommands(commands.Cog):
             await interaction.followup.send(embed=EmbedX("❌ Số tiền tối thiểu là 2,000 VND", color=discord.Color.red()), ephemeral=True)
             return
 
-        pay = await build_payment(inuser=interaction.user.id, payer=user, amount=amount, bot=self.bot, channel=interaction.channel, note=note)
-        sent: discord.Message = await interaction.channel.send(embed=pay.embed, view=pay.view)
-        record = PaymentRecord(pay.description, pay.ordercode, amount, interaction.user.id, user.id, sent.channel.id, sent.id, pay.expiresat)
-        self.bot.pending_payments[pay.description] = record
-        record.expire_task = asyncio.create_task(self.autodelete(pay.description))
+        pay = None
+        try:
+            pay = await build_payment(inuser=interaction.user.id, payer=user, amount=amount, bot=self.bot, channel=interaction.channel, note=note)
+            sent: discord.Message = await interaction.channel.send(embed=pay.embed, view=pay.view)
+        except Exception as e:
+            self.bot.logger.error(f"Could not create an invoice: {e}")
+            if pay: await self.withdraw_invoice(pay.ordercode)
+            await interaction.followup.send(embed=EmbedX("❌ Không tạo được hóa đơn", "Vui lòng thử lại sau.", discord.Color.red()), ephemeral=True)
+            return
+        # The QR is already usable: without its message id it only cannot be deleted later.
+        try: await self.bot.db.set_invoice_message(pay.ordercode, sent.id)
+        except Exception as e: self.bot.logger.error(f"Could not store the message of invoice {pay.ordercode}: {e}")
 
         await interaction.followup.send(embed=EmbedX("✅ Đã tạo QR trong kênh", color=discord.Color.green()), ephemeral=True)
 
-    async def autodelete(self, description: str):
+    @tasks.loop(minutes=1)
+    async def expire_invoices(self):
+        """Close overdue invoices. They are read from the database, so a restart does not lose any."""
         try:
-            record: Optional[PaymentRecord] = self.bot.pending_payments.get(description)
-            if not record: return
-            await asyncio.sleep(max(0, record.expires_at - int(time.time())))
-            record = self.bot.pending_payments.get(description)
-            if not record or record.paid or record.cancelled: return
-
-            channel = self.bot.get_channel(record.channel_id)
-            if isinstance(channel, (discord.TextChannel, discord.Thread)):
-                try: msg = await channel.fetch_message(record.message_id)
-                except Exception:
-                    self.bot.pending_payments.pop(description, None)
-                    return
-                latest = self.bot.pending_payments.get(description)
-                if not latest or latest.paid or latest.cancelled: return
-
-                await msg.delete()
-                try: await channel.send(embed=EmbedX("⌛ Hóa đơn đã hết hạn", f"Đơn `{record.order_code}` cho <@{record.payer_id}> đã hết hạn.", discord.Color.orange()))
-                except Exception: pass
-            self.bot.pending_payments.pop(description, None)
-
-        except asyncio.CancelledError: return
+            for invoice in await self.bot.db.due_invoices():
+                if not await self.bot.db.close_invoice(invoice["_id"], "expired"): continue
+                channel, msg = await self.find_message(invoice)
+                if not msg: continue
+                await self.attempt(msg.delete())
+                await self.attempt(channel.send(embed=EmbedX("⌛ Hóa đơn đã hết hạn", f"Đơn `{invoice['_id']}` cho <@{invoice['payer_id']}> đã hết hạn.", discord.Color.orange())))
         except Exception as e: self.bot.logger.error(f"Auto-expire error: {e}")
+
+    @expire_invoices.before_loop
+    async def before_expire_invoices(self):
+        await self.bot.wait_until_ready()
 
     @app_commands.command(name="cancelpayment", description="Huỷ một hóa đơn đang chờ (theo mã đơn)")
     @app_commands.describe(order_code="Mã đơn (orderCode) đã tạo")
     async def cancelpayment(self, interaction: discord.Interaction, order_code: int):
         await interaction.response.defer(ephemeral=True)
         if not await self.hasperm(interaction): return
-        desc_key, record = next(((k, v) for k, v in list(self.bot.pending_payments.items()) if v.order_code == order_code), (None, None))
-        if not record:
-            await interaction.followup.send(embed=EmbedX("❌ Không tìm thấy hóa đơn đang chờ với mã này", color=discord.Color.red()), ephemeral=True)
-            return
-        if record.paid:
+        invoice = await self.bot.db.get_invoice(order_code)
+        if invoice and invoice["status"] == "paid":
             await interaction.followup.send(embed=EmbedX("ℹ️ Hóa đơn này đã thanh toán trước đó", color=discord.Color.blue()), ephemeral=True)
             return
-        if record.expire_task and not record.expire_task.done():
-            record.expire_task.cancel()
-        record.cancelled = True
-        channel = self.bot.get_channel(record.channel_id)
-        if isinstance(channel, (discord.TextChannel, discord.Thread)):
-            try:
-                msg = await channel.fetch_message(record.message_id)
-                await channel.send(reference=msg, mention_author=False,
-                    embed=EmbedX("🛑 Hóa đơn đã bị huỷ", f"Đơn `{record.order_code}` đã bị huỷ bởi <@{interaction.user.id}>.", discord.Color.red()))
-                await msg.delete()
-            except: pass
-        if desc_key:
-            self.bot.pending_payments.pop(desc_key, None)
+        if not invoice or invoice["status"] != "pending":
+            await interaction.followup.send(embed=EmbedX("❌ Không tìm thấy hóa đơn đang chờ với mã này", color=discord.Color.red()), ephemeral=True)
+            return
+        try:
+            # A saved QR stays payable until PayOS itself has cancelled the order.
+            await call_payos(self.bot.payos.cancelPaymentLink, order_code)
+            closed = await self.bot.db.close_invoice(order_code, "cancelled")
+        except Exception as e:
+            self.bot.logger.error(f"Could not cancel invoice {order_code}: {e}")
+            await interaction.followup.send(embed=EmbedX("❌ Chưa huỷ được hóa đơn", f"Mã đơn `{order_code}` có thể vẫn thanh toán được. Vui lòng thử lại hoặc kiểm tra trên PayOS.", discord.Color.red()), ephemeral=True)
+            return
+        if not closed:
+            await interaction.followup.send(embed=EmbedX("ℹ️ Hóa đơn này vừa được thanh toán hoặc hết hạn", color=discord.Color.blue()), ephemeral=True)
+            return
+        channel, msg = await self.find_message(invoice)
+        if msg:
+            await self.attempt(channel.send(reference=msg, mention_author=False,
+                embed=EmbedX("🛑 Hóa đơn đã bị huỷ", f"Đơn `{order_code}` đã bị huỷ bởi <@{interaction.user.id}>.", discord.Color.red())))
+            await self.attempt(msg.delete())
 
-        await interaction.followup.send(embed=EmbedX("✅ Đã huỷ hóa đơn", f"Mã đơn: `{record.order_code}` cho <@{record.payer_id}> đã được huỷ thành công.", discord.Color.green()), ephemeral=True)
+        await interaction.followup.send(embed=EmbedX("✅ Đã huỷ hóa đơn", f"Mã đơn: `{order_code}` cho <@{invoice['payer_id']}> đã được huỷ thành công.", discord.Color.green()), ephemeral=True)
 
     @app_commands.command(name="status", description="Show bot status")
     async def status(self, interaction: discord.Interaction):
@@ -138,7 +149,9 @@ class BotCommands(commands.Cog):
         for idx, c in enumerate(customers, start=1):
             uid, total = int(c["_id"]), c.get("total_amount", 0)
             member, cached = guilds.get_member(uid) if guilds else None, self.bot.get_user(uid)
-            lines.append(f"**#{idx}** {member.mention if member else f"<@{uid}>"}\n> :bust_in_silhouette: `{member.display_name if member else cached.name if cached else f"ID: {uid}"}` `<{uid}>`\n> :coin: `{vndformat(total)}`\n")
+            mention = member.mention if member else f"<@{uid}>"
+            name = member.display_name if member else cached.name if cached else f"ID: {uid}"
+            lines.append(f"**#{idx}** {mention}\n> :bust_in_silhouette: `{name}` `<{uid}>`\n> :coin: `{vndformat(total)}`\n")
 
         await PaginatedView(lines, 5, ":notepad_spiral: Danh sách khách hàng").send_message(interaction)
 
@@ -158,7 +171,8 @@ class BotCommands(commands.Cog):
             uid, total = int(d["_id"]), int(d.get("total_amount", 0))
             member, cached = guild.get_member(uid) if guild else None, self.bot.get_user(uid)
             prefix = medals.get(idx, f"#{idx}")
-            lines.append(f"{prefix} {member.mention if member else f"<@{uid}>"} — `{vndformat(total)}`")
+            mention = member.mention if member else f"<@{uid}>"
+            lines.append(f"{prefix} {mention} — `{vndformat(total)}`")
         await interaction.followup.send(embed=EmbedX(f"📊 Top {lim} — {period}", "\n".join(lines), discord.Color.blue()))
 
     @app_commands.command(name="history", description="Lịch sử giao dịch của bạn theo khoảng thời gian")
@@ -242,58 +256,43 @@ class BotCommands(commands.Cog):
         await interaction.followup.send(content="CSV xuất thành công", file=discord.File(buf, filename=filename), ephemeral=True)
 
     @commands.Cog.listener()
-    async def on_payos(self, data: dict) -> None:
-        try:
-            if not bool(data.get("success", False)) and str(data.get("desc", "")).lower() != "success": return await self.bot.log(title="❌ Webhook thất bại", message=f"Payload: `{data}`")
+    async def on_payment_problem(self, title: str, message: str) -> None:
+        await self.bot.wait_until_ready()
+        await self.attempt(self.bot.log(title, message))
 
-            desc_key: str = str(data["data"]["description"]).split()[-1]
-            amount: int = int(data["data"]["amount"])
-            order_code: Optional[int] = data["data"].get("orderCode")
-            paste = requests.get(f"https://api.pastes.dev/{desc_key}", headers={"User-Agent": "Stella/1.0"}).text.split()
+    @commands.Cog.listener()
+    async def on_payment_recorded(self, invoice: dict) -> None:
+        """Thank the customer. The payment is already stored, so every step here is best effort."""
+        await self.bot.wait_until_ready()
+        payer_id = invoice["payer_id"]
+        payer = await self.attempt(self.bot.fetch_user(payer_id))
+        guild = self.bot.get_guild(self.bot.guild_id)
+        member = guild.get_member(payer_id) if guild else None
+        role = guild.get_role(894580615146508289) if guild else None
 
-            inuser = await self.bot.fetch_user(int(paste[0]))
-            payer = await self.bot.fetch_user(int(paste[1]))
-            await self.bot.db.save(int(paste[1]), amount)
-
-            guild = self.bot.get_guild(self.bot.guild_id)
-            member = guild.get_member(payer.id) if guild else None
-            role = guild.get_role(894580615146508289) if guild else None
-            record: Optional[PaymentRecord] = self.bot.pending_payments.get(desc_key)
-            channel = self.bot.get_channel(int(paste[2]))
-            if record and record.expire_task and not record.expire_task.done():
-                record.expire_task.cancel()
-
-            pay_time_unix = int(time.time())
-            embed = EmbedX(
-                ":ringed_planet: Thanh toán thành công",
-                (
-                    "Cảm ơn bạn đã sử dụng dịch vụ của chúng tôi\n\n"
-                    ":bank: **|** **Thông tin**:\n"
-                    f"> Người thụ hưởng: {inuser.mention}\n"
-                    f"> Số tiền đã thanh toán: `{amount:,}vnđ`\n"
-                    f"> Thanh toán bởi: {payer.mention}\n"
-                    f"> Mã đơn: `{order_code or (record.order_code if record else '—')}`\n\n"
-                    f":hourglass: Thời gian thanh toán: **<t:{pay_time_unix}:F>**\n"
-                ),
-                discord.Color.blue()
-            )
-            embed.set_author(name=payer.name, icon_url=payer.display_avatar.url)
-            if member and role and role not in member.roles:
+        embed = EmbedX(
+            ":ringed_planet: Thanh toán thành công",
+            (
+                "Cảm ơn bạn đã sử dụng dịch vụ của chúng tôi\n\n"
+                ":bank: **|** **Thông tin**:\n"
+                f"> Người thụ hưởng: <@{invoice['inuser_id']}>\n"
+                f"> Số tiền đã thanh toán: `{invoice['amount']:,}vnđ`\n"
+                f"> Thanh toán bởi: <@{payer_id}>\n"
+                f"> Mã đơn: `{invoice['_id']}`\n\n"
+                f":hourglass: Thời gian thanh toán: **<t:{int(time.time())}:F>**\n"
+            ),
+            discord.Color.blue()
+        )
+        if payer: embed.set_author(name=payer.name, icon_url=payer.display_avatar.url)
+        if member and role and role not in member.roles:
+            try:
                 await member.add_roles(role)
-                embed.description += f"\n> Đã thêm role `Customer` cho `{payer.name}`!"
-            if record and isinstance(channel, (discord.TextChannel, discord.Thread)):
-                try:
-                    msg = await channel.fetch_message(record.message_id)
-                    await channel.send(reference=msg.to_reference(), mention_author=False, embed=embed)
-                    await msg.delete()
-                except Exception:
-                    if isinstance(channel, (discord.TextChannel, discord.Thread)): await channel.send(embed=embed)
-                record.paid = True
-                self.bot.pending_payments.pop(desc_key, None)
-            else:
-                if isinstance(channel, (discord.TextChannel, discord.Thread)):
-                    await channel.send(embed=embed)
-            await self.bot.log(embed.title, embed.description, payer)
+                embed.description += f"\n> Đã thêm role `Customer` cho `{member.name}`!"
+            except Exception as e: self.bot.logger.error(f"Could not give the customer role to {payer_id}: {e}")
 
-        except Exception as e:
-            self.bot.logger.error(f"Lỗi xử lý webhook: {e}")
+        channel, msg = await self.find_message(invoice)
+        if channel:
+            reference = msg.to_reference(fail_if_not_exists=False) if msg else None
+            await self.attempt(channel.send(reference=reference, mention_author=False, embed=embed))
+        if msg: await self.attempt(msg.delete())
+        await self.attempt(self.bot.log(embed.title, embed.description, payer))

@@ -48,11 +48,15 @@ Bot sẽ chạy cùng FastAPI trên `0.0.0.0:19131`.
 - URL: `http(s)://<domain_or_ip>:19131/api/payos`
 - Phương thức: POST
 - Đảm bảo cổng 19131 được mở ra internet hoặc dùng reverse proxy.
-- Nên cấu hình xác minh chữ ký (chưa bật trong code mẫu này).
+- Bot xác minh chữ ký của mọi webhook bằng `PAYOS_CHECKSUM_KEY`. Webhook sai chữ ký, hoặc khi biến này trống hay sai, sẽ bị từ chối (HTTP 400) và giao dịch không được ghi nhận. Lý do được ghi ở console.
+- Nếu số tiền nhận được khác với hóa đơn đang chờ, bot không ghi nhận giao dịch mà báo vào kênh log để staff kiểm tra.
+- Bot chỉ báo thành công cho PayOS (HTTP 200) sau khi giao dịch đã được lưu vào MongoDB. Nếu chưa lưu được, bot trả về HTTP 503 và báo vào kênh log.
+- Mỗi mã đơn chỉ được ghi nhận một lần, kể cả khi PayOS gửi lại webhook. Nếu một đơn nhận thêm một chuyển khoản khác, hoặc không tìm thấy hóa đơn của giao dịch, bot báo vào kênh log và không ghi nhận.
+- Hóa đơn đã huỷ hoặc hết hạn mà vẫn được thanh toán thì giao dịch vẫn được ghi nhận, kèm cảnh báo trong kênh log.
 
 ### Sử dụng lệnh
-- `/payment user amount`: tạo QR cho người dùng chỉ định, gửi embed vào kênh hiện tại.
-- `/cancelpayment order_code`: huỷ hóa đơn đang chờ theo mã đơn.
+- `/payment user amount`: tạo QR cho người dùng chỉ định, gửi embed vào kênh hiện tại. Nếu PayOS không trả lời trong 30 giây hoặc không gửi được QR vào kênh, bot báo lỗi; hóa đơn không gửi được QR sẽ được huỷ trên PayOS.
+- `/cancelpayment order_code`: huỷ hóa đơn đang chờ theo mã đơn, trên cả PayOS để QR đã lưu không còn thanh toán được. Nếu PayOS không xác nhận việc huỷ, hóa đơn được giữ nguyên và bot báo lỗi.
 - `/status`: xem ping, RAM, uptime.
 - `/list`: liệt kê top khách hàng theo tổng chi tiêu.
 
@@ -77,9 +81,16 @@ Bot sẽ chạy cùng FastAPI trên `0.0.0.0:19131`.
 - `/export <tháng> [năm]`: Xuất file CSV lịch sử giao dịch của tháng.
 
 ### Bảo mật & riêng tư
-- Không lưu thông tin thẻ/tài khoản PayOS. DB chỉ lưu `user_id` (Discord), `amount`, `timestamp`.
+- Không lưu thông tin thẻ/tài khoản PayOS. DB lưu giao dịch (mã đơn, `user_id` Discord, `amount`, `timestamp`) trong `payments` và hóa đơn (mã đơn, ID người tạo, người thanh toán, kênh, tin nhắn, số tiền, hạn, trạng thái, mã giao dịch) trong `invoices`.
 - Hạn chế chia sẻ token. Nếu lộ, hãy regenerate trên Discord Developer Portal.
-- Dịch vụ `pastes.dev` hiện dùng để chứa `inuser_id payer_id channel_id`. Cân nhắc thay bằng DB nội bộ hoặc ký/ mã hoá nội dung mô tả.
+- Nội dung chuyển khoản là mã đơn. Dịch vụ `pastes.dev` chỉ còn được đọc cho các hóa đơn tạo trước khi hóa đơn được lưu trong MongoDB.
+
+### Chạy kiểm thử
+bash
+pip install -r requirements-dev.txt
+python -m pytest
+
+Kiểm thử dùng dữ liệu giả, không kết nối Discord, MongoDB hay PayOS.
 
 ### Khắc phục sự cố
 - Kiểm tra biến môi trường: `echo $Env:DISCORD_TOKEN` (PowerShell)
